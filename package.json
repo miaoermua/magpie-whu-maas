@@ -1,8 +1,8 @@
 {
   "name": "@miaoer/magpie-whu-maas",
-  "version": "0.1.1",
-  "description": "武汉大学大模型服务平台（MAAS）Magpie 插件：填入 session_id 自动导入 API Key 并读取实时额度。",
-  "description_en": "Magpie provider plugin for Wuhan University MAAS. Paste your session_id to import the API key and read live quota.",
+  "version": "0.1.2",
+  "description": "武汉大学大模型服务平台（MAAS）Magpie 插件：可用 Cookie 登录自动导入 API Key 并读取实时额度，也支持直接填写 API Key。",
+  "description_en": "Magpie provider plugin for Wuhan University MAAS. Sign in with a cookie to auto-import the API key and read live quota, or paste an API key directly.",
   "type": "module",
   "main": "./index.mjs",
   "files": ["index.mjs", "README.md", "README_en.md"],
@@ -11,8 +11,8 @@
   "magpie": {
     "name": "武汉大学 MAAS",
     "summary": {
-      "zh": "武汉大学大模型服务平台（MAAS）Magpie 插件。使用前请先在“智慧珞珈 - AI 智能体 - 大模型 API 申请（试用）”申请并获批。填入 session_id 即可自动导入 API Key 并读取实时额度。",
-      "en": "Wuhan University MAAS provider for Magpie. Apply for and receive approval for a model API trial in Smart Luojia before use. Paste your session_id to import the API key and read live quota."
+      "zh": "武汉大学大模型服务平台（MAAS）Magpie 插件。使用前请先在"智慧珞珈 - AI 智能体 - 大模型 API 申请（试用）"申请并获批。可用 Cookie 登录自动导入 API Key 并读取实时额度，也支持直接填写 API Key。",
+      "en": "Wuhan University MAAS provider for Magpie. Apply for and receive approval for a model API trial in Smart Luojia before use. Sign in with a cookie to auto-import the API key and read live quota, or paste an API key directly."
     },
     "maxConcurrency": 4
   },

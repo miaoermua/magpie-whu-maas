@@ -254,6 +254,45 @@ function sessionIdFrom(value) {
   return ""
 }
 
+// Normalizes whatever the user pasted as a "cookie" into a plain "k=v; k2=v2"
+// string suitable for the HTTP Cookie header. Accepts:
+//   - bare cookie pairs:  whu_oss=abc123
+//   - full Cookie header: Cookie: whu_oss=abc123; other=1
+//   - JSON:               {"whu_oss":"abc123"}
+// Returns "" if nothing usable is found.
+function cookieFrom(value) {
+  const raw = String(value ?? "").trim()
+  if (!raw) return ""
+  // Strip a leading "Cookie:" label if the user copied the full header.
+  const stripped = raw.replace(/^cookie\s*:\s*/i, "")
+  if (stripped.startsWith("{")) {
+    try {
+      const obj = JSON.parse(stripped)
+      const pairs = Object.entries(obj).map(([k, v]) => `${k}=${v}`)
+      if (pairs.length) return pairs.join("; ")
+    } catch {}
+  }
+  // Accept "key=value" or "key=value; key2=value2" style strings.
+  if (/^[A-Za-z0-9._~+%/-]+=\S+/.test(stripped)) return stripped.replace(/\s*;\s*/g, "; ").trim()
+  return ""
+}
+
+// Tries to extract a session_id from a cookie string (some MAAS deployments
+// store it as a cookie value rather than in login-store).
+function sessionIdFromCookie(cookie) {
+  const pairs = String(cookie ?? "").split(";")
+  for (const pair of pairs) {
+    const eq = pair.indexOf("=")
+    if (eq === -1) continue
+    const key = pair.slice(0, eq).trim()
+    const val = pair.slice(eq + 1).trim()
+    if (/session/i.test(key)) return val
+    // A bare long value might be the session itself.
+    if (/^[A-Za-z0-9._~+/=-]{16,256}$/.test(val) && key !== "") return val
+  }
+  return ""
+}
+
 function pointsOf(text) {
   const match = String(text ?? "").replace(/,/g, "").match(/(-?\d+(?:\.\d+)?)/)
   return match ? nonNegativeNumber(match[1]) : undefined
@@ -379,10 +418,12 @@ function createPlugin(options = {}, directory) {
     await persistLedger()
   }
 
-  async function portalJson(output, outputs, inputs, state) {
+  async function portalJson(output, outputs, inputs, state, cookie = "") {
+    const headers = { accept: "application/json", "content-type": "application/json" }
+    if (cookie) headers.cookie = cookie
     const response = await fetchImpl(new URL("/_dash-update-component", PORTAL), {
       method: "POST",
-      headers: { accept: "application/json", "content-type": "application/json" },
+      headers,
       body: JSON.stringify(dashRequest(output, outputs, inputs, state)),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       redirect: "error",
@@ -391,7 +432,15 @@ function createPlugin(options = {}, directory) {
     return response.json()
   }
 
-  async function importKey(sessionId) {
+  // Imports an API Key from the MAAS "virtual keys" page. Accepts either a
+  // session_id (legacy login-store flow) or a raw cookie string (sent as the
+  // HTTP Cookie header). When a cookie is provided we also try to extract a
+  // session_id from it so login-store.data is populated — covering both the
+  // Cookie-header auth path and the login-store path in one call.
+  async function importKey(authInfo = {}) {
+    const sessionId = authInfo.sessionId || sessionIdFromCookie(authInfo.cookie)
+    const cookie = authInfo.cookie || ""
+    const loginStore = sessionId ? { session_id: sessionId } : {}
     const body = await portalJson(
       "keys-grid.rowData",
       { id: "keys-grid", property: "rowData" },
@@ -402,24 +451,29 @@ function createPlugin(options = {}, directory) {
       ],
       [
         { id: "keys-search-input", property: "value", value: "" },
-        { id: "login-store", property: "data", value: { session_id: sessionId } },
+        { id: "login-store", property: "data", value: loginStore },
       ],
+      cookie,
     )
     return keyFromRows(body?.response?.["keys-grid"]?.rowData)
   }
 
   async function fetchQuota(auth) {
     const sessionId = sessionIdFrom(auth?.metadata?.sessionId)
-    if (!sessionId) return null
+    const cookie = auth?.metadata?.cookie || ""
+    // Need at least one of session_id or cookie to authenticate the portal call.
+    if (!sessionId && !cookie) return null
     const cacheKey = accountKey(auth)
     const hit = quotaCache.get(cacheKey)
     if (hit && Date.now() - hit.at < USAGE_TTL_MS) return hit.value
     try {
+      const loginStore = sessionId ? { session_id: sessionId } : {}
       const body = await portalJson(
         DASHBOARD_OUTPUT,
         DASHBOARD_OUTPUTS,
         [{ id: "page-store", property: "data", value: { page: "dashboard", nav_id: 6 } }],
-        [{ id: "login-store", property: "data", value: { session_id: sessionId } }],
+        [{ id: "login-store", property: "data", value: loginStore }],
+        cookie,
       )
       const quota = dashboardQuota(body)
       if (quota) quotaCache.set(cacheKey, { at: Date.now(), value: quota })
@@ -443,24 +497,27 @@ function createPlugin(options = {}, directory) {
       provider: PROVIDER,
       methods: [{
         type: "api",
-        label: "武汉大学 MAAS 会话",
+        label: "用 Cookie 登录（免填 API Key）",
         keyless: true,
         prompts: [{
           type: "password",
-          key: "session",
-          required: true,
-          message: "请先在智慧珞珈 - AI 智能体 - 大模型API申请（试用）获批。然后粘贴 MAAS 浏览器本地存储 login-store 里的 session_id，插件会自动导入 API Key 并读取额度",
+          key: "cookie",
+          required: false,
+          message: "可选：粘贴 MAAS 浏览器 Cookie（如 whu_oss=xxxx），插件会自动登录导入 API Key 并读取额度。跳过则改用直接填写 API Key 的方式。",
         }],
         async authorize(inputs = {}) {
-          const sessionId = sessionIdFrom(inputs.session ?? inputs.cookie)
-          if (!sessionId) return { type: "failed", error: "请粘贴 MAAS 的 session_id" }
+          const cookie = cookieFrom(inputs.cookie)
+          if (!cookie) return { type: "failed", error: "未提供 Cookie，请改用「直接填写 API Key」方式登录" }
+          // Build auth info: send cookie as HTTP header, and also try to extract
+          // a session_id from it for the login-store path.
+          const sessionId = sessionIdFromCookie(cookie)
           let key = ""
           try {
-            key = await importKey(sessionId)
+            key = await importKey({ sessionId, cookie })
           } catch (error) {
-            return { type: "failed", error: `无法从会话导入 API Key：${error?.message || "网络错误"}` }
+            return { type: "failed", error: `无法从 Cookie 导入 API Key：${error?.message || "网络错误"}` }
           }
-          if (!key) return { type: "failed", error: "会话里没有可用的 API Key。请先在 MAAS「虚拟密钥」页面确认已创建密钥，并重新导出 session_id" }
+          if (!key) return { type: "failed", error: "Cookie 登录后没有找到可用的 API Key。请先在 MAAS「虚拟密钥」页面确认已创建密钥，或改用直接填写 API Key 的方式登录" }
           let response
           try {
             response = await fetchImpl(`${baseURL}/models`, {
@@ -476,7 +533,38 @@ function createPlugin(options = {}, directory) {
             return { type: "failed", error: `导入的 API Key 被 MAAS 拒绝（HTTP ${response.status}）` }
           }
           await response.body?.cancel().catch(() => {})
-          return { type: "success", key, metadata: { sessionId } }
+          const metadata = { cookie }
+          if (sessionId) metadata.sessionId = sessionId
+          return { type: "success", key, metadata }
+        },
+      }, {
+        type: "api",
+        label: "直接填写 API Key",
+        prompts: [{
+          type: "password",
+          key: "key",
+          required: true,
+          message: "粘贴 MAAS 的 API Key（以 sk- 开头）。可从 MAAS 平台「虚拟密钥」页面获取。",
+        }],
+        async authorize(inputs = {}) {
+          const key = String(inputs.key ?? "").trim()
+          if (!key) return { type: "failed", error: "请粘贴 MAAS 的 API Key" }
+          let response
+          try {
+            response = await fetchImpl(`${baseURL}/models`, {
+              headers: { authorization: `Bearer ${key}`, accept: "application/json" },
+              signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+              redirect: "error",
+            })
+          } catch (error) {
+            return { type: "failed", error: `无法验证 API Key：${error?.message || "网络错误"}` }
+          }
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => {})
+            return { type: "failed", error: `API Key 被 MAAS 拒绝（HTTP ${response.status}）` }
+          }
+          await response.body?.cancel().catch(() => {})
+          return { type: "success", key }
         },
       }],
       async loader(getAuth) {
@@ -542,7 +630,7 @@ function createPlugin(options = {}, directory) {
         } else {
           windows.push({
             name: "MAAS 初始积分（参考）",
-            display: `初始总积分 ${totalPoints}；${auth.metadata?.sessionId ? "实时额度读取失败" : "未提供 session_id，实时余额不可读"}，不代表当前剩余积分`,
+            display: `初始总积分 ${totalPoints}；${(auth.metadata?.sessionId || auth.metadata?.cookie) ? "实时额度读取失败" : "未提供 Cookie 或 session_id，实时余额不可读"}，不代表当前剩余积分`,
             unit: "credits",
             aside: true,
           })
@@ -596,6 +684,8 @@ export const _internal = {
   usagesFromText,
   tapUsageResponse,
   sessionIdFrom,
+  cookieFrom,
+  sessionIdFromCookie,
   dashboardQuota,
   keyFromRows,
   createPlugin,
