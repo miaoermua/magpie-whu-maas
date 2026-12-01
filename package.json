@@ -1,5 +1,5 @@
 {
-  "name": "@miaoer/magpie-whu-maas",
+  "name": "@miaoermua/magpie-whu-maas",
   "version": "0.1.5",
   "description": "武汉大学大模型服务平台（MAAS）Magpie 插件：用 session_id 自动导入 API Key 并读取实时额度，也支持直接填写 API Key。",
   "description_en": "Magpie provider plugin for Wuhan University MAAS. Use a session_id to auto-import the API key and read live quota, or paste an API key directly.",
