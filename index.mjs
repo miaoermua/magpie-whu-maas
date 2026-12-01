@@ -244,52 +244,21 @@ function sessionIdFrom(value) {
   if (!raw) return ""
   if (raw.startsWith("{")) {
     try {
-      const candidate = String(JSON.parse(raw)?.session_id ?? "").trim()
-      if (candidate) return candidate
+      const parsed = JSON.parse(raw)
+      const direct = String(parsed?.session_id ?? parsed?.data?.session_id ?? "").trim()
+      if (direct) return direct
+      const loginState = Array.isArray(parsed?.state)
+        ? parsed.state.find((entry) => entry?.id === "login-store" && entry?.property === "data")?.value
+        : parsed?.state?.["login-store"]?.data
+      const fromState = String(loginState?.session_id ?? "").trim()
+      if (fromState) return fromState
+      const nested = parsed?.login_store?.data?.session_id ?? parsed?.loginStore?.data?.session_id
+      if (typeof nested === "string" && nested.trim()) return nested.trim()
     } catch {}
   }
   const named = raw.match(/(?:^|[;,\s"']+)session_id["']?\s*[:=]\s*["']?([^;"'\s,}]+)/i)
   if (named) return decodeURIComponent(named[1]).trim()
   if (/^[A-Za-z0-9._~+/=-]{16,256}$/.test(raw)) return raw
-  return ""
-}
-
-// Normalizes whatever the user pasted as a "cookie" into a plain "k=v; k2=v2"
-// string suitable for the HTTP Cookie header. Accepts:
-//   - bare cookie pairs:  whu_oss=abc123
-//   - full Cookie header: Cookie: whu_oss=abc123; other=1
-//   - JSON:               {"whu_oss":"abc123"}
-// Returns "" if nothing usable is found.
-function cookieFrom(value) {
-  const raw = String(value ?? "").trim()
-  if (!raw) return ""
-  // Strip a leading "Cookie:" label if the user copied the full header.
-  const stripped = raw.replace(/^cookie\s*:\s*/i, "")
-  if (stripped.startsWith("{")) {
-    try {
-      const obj = JSON.parse(stripped)
-      const pairs = Object.entries(obj).map(([k, v]) => `${k}=${v}`)
-      if (pairs.length) return pairs.join("; ")
-    } catch {}
-  }
-  // Accept "key=value" or "key=value; key2=value2" style strings.
-  if (/^[A-Za-z0-9._~+%/-]+=\S+/.test(stripped)) return stripped.replace(/\s*;\s*/g, "; ").trim()
-  return ""
-}
-
-// Tries to extract a session_id from a cookie string (some MAAS deployments
-// store it as a cookie value rather than in login-store).
-function sessionIdFromCookie(cookie) {
-  const pairs = String(cookie ?? "").split(";")
-  for (const pair of pairs) {
-    const eq = pair.indexOf("=")
-    if (eq === -1) continue
-    const key = pair.slice(0, eq).trim()
-    const val = pair.slice(eq + 1).trim()
-    if (/session/i.test(key)) return val
-    // A bare long value might be the session itself.
-    if (/^[A-Za-z0-9._~+/=-]{16,256}$/.test(val) && key !== "") return val
-  }
   return ""
 }
 
@@ -330,20 +299,43 @@ function dashboardQuota(response) {
 }
 
 function keyFromRows(rows) {
-  const list = Array.isArray(rows) ? rows : []
-  // The exact rowData column names are not captured in the HAR, so accept the
-  // common spellings for the key value and treat only clearly dead keys as unusable.
-  const keyOf = (row) => {
-    if (!row || typeof row !== "object") return ""
-    for (const field of ["key", "api_key", "apiKey", "token"]) {
-      const value = row[field]
-      if (typeof value === "string" && value.trim().startsWith("sk-")) return value.trim()
+  const list = Array.isArray(rows) ? rows : rows && typeof rows === "object" ? Object.values(rows) : []
+  const findPrefixedKey = (value, seen = new Set()) => {
+    if (typeof value === "string") {
+      const candidate = value.trim()
+      return candidate.startsWith("sk-") ? candidate : ""
+    }
+    if (!value || typeof value !== "object" || seen.has(value)) return ""
+    seen.add(value)
+    for (const child of Array.isArray(value) ? value : Object.values(value)) {
+      const candidate = findPrefixedKey(child, seen)
+      if (candidate) return candidate
     }
     return ""
   }
   const dead = (row) => /^(revoked|deleted|expired|disabled)$/i.test(String(row?.status ?? row?.state ?? ""))
-  const chosen = list.find((row) => keyOf(row) && !dead(row))
-  return chosen ? keyOf(chosen) : ""
+  for (const row of list) {
+    if (!row || typeof row !== "object" || dead(row)) continue
+    // Prefer explicit key fields but do not assume key length or a prefix:
+    // validation against the platform's /models endpoint is authoritative.
+    for (const field of ["key", "api_key", "apiKey", "token", "api_token", "secret"]) {
+      if (typeof row[field] === "string" && row[field].trim()) return row[field].trim()
+    }
+    const key = findPrefixedKey(row)
+    if (key) return key
+  }
+  return ""
+}
+
+function dashConfigEndId(html) {
+  const script = String(html ?? "").match(/<script\b[^>]*id=["']_dash-config["'][^>]*>([\s\S]*?)<\/script>/i)?.[1]
+  if (!script) return ""
+  try {
+    const config = JSON.parse(script)
+    return typeof config?.end_id === "string" ? config.end_id : typeof config?.endId === "string" ? config.endId : ""
+  } catch {
+    return ""
+  }
 }
 
 function dashRequest(output, outputs, inputs, state) {
@@ -418,62 +410,100 @@ function createPlugin(options = {}, directory) {
     await persistLedger()
   }
 
-  async function portalJson(output, outputs, inputs, state, cookie = "") {
-    const headers = { accept: "application/json", "content-type": "application/json" }
-    if (cookie) headers.cookie = cookie
-    const response = await fetchImpl(new URL("/_dash-update-component", PORTAL), {
+  async function portalEndId() {
+    const headers = { accept: "text/html" }
+    const response = await fetchImpl(PORTAL, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      redirect: "error",
+    })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`读取 MAAS 页面失败（HTTP ${response.status}）`)
+    }
+    const endId = dashConfigEndId(await response.text())
+    if (!endId) throw new Error("MAAS 页面未返回 Dash end_id，无法提交会话回调")
+    return endId
+  }
+
+  async function portalJson(output, outputs, inputs, state) {
+    // Dash 4 requires the endId embedded in the current page's _dash-config.
+    // The value changes between page loads, so fetch it instead of hard-coding
+    // a stale id copied from a HAR.
+    const endId = await portalEndId()
+    const url = new URL("/_dash-update-component", PORTAL)
+    url.searchParams.set("endId", endId)
+    const headers = {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: new URL(PORTAL).origin,
+      referer: PORTAL,
+    }
+    const response = await fetchImpl(url, {
       method: "POST",
       headers,
       body: JSON.stringify(dashRequest(output, outputs, inputs, state)),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       redirect: "error",
     })
-    if (!response.ok) return null
-    return response.json()
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`MAAS ${output} 回调失败（HTTP ${response.status}）`)
+    }
+    try {
+      return await response.json()
+    } catch {
+      throw new Error(`MAAS ${output} 回调返回了无效 JSON`)
+    }
   }
 
-  // Imports an API Key from the MAAS "virtual keys" page. Accepts either a
-  // session_id (legacy login-store flow) or a raw cookie string (sent as the
-  // HTTP Cookie header). When a cookie is provided we also try to extract a
-  // session_id from it so login-store.data is populated — covering both the
-  // Cookie-header auth path and the login-store path in one call.
-  async function importKey(authInfo = {}) {
-    const sessionId = authInfo.sessionId || sessionIdFromCookie(authInfo.cookie)
-    const cookie = authInfo.cookie || ""
-    const loginStore = sessionId ? { session_id: sessionId } : {}
+  // Imports an API Key from the MAAS "virtual keys" callback. The portal's
+  // Dash app reads login-store.session_id from the callback state; no Cookie
+  // header is needed. Diagnostics contain field names/counts only.
+  async function importKey(sessionId) {
     const body = await portalJson(
       "keys-grid.rowData",
       { id: "keys-grid", property: "rowData" },
       [
         { id: "keys-refresh-signal", property: "data", value: {} },
-        { id: "keys-search-btn", property: "n_clicks", value: null },
-        { id: "keys-search-input", property: "n_submit", value: null },
+        { id: "keys-search-btn", property: "n_clicks" },
+        { id: "keys-search-input", property: "n_submit" },
       ],
       [
         { id: "keys-search-input", property: "value", value: "" },
-        { id: "login-store", property: "data", value: loginStore },
+        { id: "login-store", property: "data", value: { session_id: sessionId } },
       ],
-      cookie,
     )
-    return keyFromRows(body?.response?.["keys-grid"]?.rowData)
+    const grid = body?.response?.["keys-grid"]
+    const rows = Array.isArray(grid?.rowData) ? grid.rowData
+      : Array.isArray(grid?.rows) ? grid.rows
+        : Array.isArray(grid?.data) ? grid.data
+          : Array.isArray(grid) ? grid : []
+    const key = keyFromRows(rows)
+    const fields = rows[0] && typeof rows[0] === "object" ? Object.keys(rows[0]).slice(0, 30) : []
+    const responseFields = grid && typeof grid === "object" && !Array.isArray(grid) ? Object.keys(grid).slice(0, 30) : []
+    return {
+      key,
+      rowCount: rows.length,
+      fields,
+      responseFields,
+      hasResponse: Boolean(body?.response),
+    }
   }
 
   async function fetchQuota(auth) {
     const sessionId = sessionIdFrom(auth?.metadata?.sessionId)
-    const cookie = auth?.metadata?.cookie || ""
-    // Need at least one of session_id or cookie to authenticate the portal call.
-    if (!sessionId && !cookie) return null
+    if (!sessionId) return null
     const cacheKey = accountKey(auth)
     const hit = quotaCache.get(cacheKey)
     if (hit && Date.now() - hit.at < USAGE_TTL_MS) return hit.value
     try {
-      const loginStore = sessionId ? { session_id: sessionId } : {}
       const body = await portalJson(
         DASHBOARD_OUTPUT,
         DASHBOARD_OUTPUTS,
         [{ id: "page-store", property: "data", value: { page: "dashboard", nav_id: 6 } }],
-        [{ id: "login-store", property: "data", value: loginStore }],
-        cookie,
+        [{ id: "login-store", property: "data", value: { session_id: sessionId } }],
       )
       const quota = dashboardQuota(body)
       if (quota) quotaCache.set(cacheKey, { at: Date.now(), value: quota })
@@ -497,27 +527,32 @@ function createPlugin(options = {}, directory) {
       provider: PROVIDER,
       methods: [{
         type: "api",
-        label: "用 Cookie 登录（免填 API Key）",
+        label: "MAAS 会话 ID 登录（自动导入 API Key）",
         keyless: true,
         prompts: [{
           type: "password",
-          key: "cookie",
-          required: false,
-          message: "可选：粘贴 MAAS 浏览器 Cookie（如 whu_oss=xxxx），插件会自动登录导入 API Key 并读取额度。跳过则改用直接填写 API Key 的方式。",
+          key: "sessionId",
+          required: true,
+          message: "在 MAAS 已登录浏览器的 DevTools → Network → _dash-update-component 请求负载中复制 state.login-store.data.session_id。不要粘贴 Cookie、curl 命令或 HAR。",
         }],
         async authorize(inputs = {}) {
-          const cookie = cookieFrom(inputs.cookie)
-          if (!cookie) return { type: "failed", error: "未提供 Cookie，请改用「直接填写 API Key」方式登录" }
-          // Build auth info: send cookie as HTTP header, and also try to extract
-          // a session_id from it for the login-store path.
-          const sessionId = sessionIdFromCookie(cookie)
-          let key = ""
+          const sessionId = sessionIdFrom(inputs.sessionId ?? inputs.session)
+          if (!sessionId) return { type: "failed", error: "请填写 MAAS 的 login-store session_id" }
+          let imported
           try {
-            key = await importKey({ sessionId, cookie })
+            imported = await importKey(sessionId)
           } catch (error) {
-            return { type: "failed", error: `无法从 Cookie 导入 API Key：${error?.message || "网络错误"}` }
+            return { type: "failed", error: `无法通过 MAAS session_id 导入 API Key：${error?.message || "网络错误"}` }
           }
-          if (!key) return { type: "failed", error: "Cookie 登录后没有找到可用的 API Key。请先在 MAAS「虚拟密钥」页面确认已创建密钥，或改用直接填写 API Key 的方式登录" }
+          const key = imported.key
+          if (!key) {
+            const fields = imported.fields.length ? `；rowData 字段：${imported.fields.join(", ")}` : "；回调未返回 rowData 字段"
+            const responseFields = imported.responseFields.length ? `；keys-grid 字段：${imported.responseFields.join(", ")}` : ""
+            return {
+              type: "failed",
+              error: `session_id 登录后没有找到可用的 API Key（回调返回 ${imported.rowCount} 行${fields}${responseFields}）。请确认 MAAS「虚拟密钥」页面已加载可用密钥，或改用直接填写 API Key 登录。`,
+            }
+          }
           let response
           try {
             response = await fetchImpl(`${baseURL}/models`, {
@@ -533,9 +568,7 @@ function createPlugin(options = {}, directory) {
             return { type: "failed", error: `导入的 API Key 被 MAAS 拒绝（HTTP ${response.status}）` }
           }
           await response.body?.cancel().catch(() => {})
-          const metadata = { cookie }
-          if (sessionId) metadata.sessionId = sessionId
-          return { type: "success", key, metadata }
+          return { type: "success", key, metadata: { sessionId } }
         },
       }, {
         type: "api",
@@ -544,7 +577,7 @@ function createPlugin(options = {}, directory) {
           type: "password",
           key: "key",
           required: true,
-          message: "粘贴 MAAS 的 API Key（以 sk- 开头）。可从 MAAS 平台「虚拟密钥」页面获取。",
+          message: "粘贴 MAAS 平台「虚拟密钥」页面中的 API Key；插件会通过 /models 验证。",
         }],
         async authorize(inputs = {}) {
           const key = String(inputs.key ?? "").trim()
@@ -630,7 +663,7 @@ function createPlugin(options = {}, directory) {
         } else {
           windows.push({
             name: "MAAS 初始积分（参考）",
-            display: `初始总积分 ${totalPoints}；${(auth.metadata?.sessionId || auth.metadata?.cookie) ? "实时额度读取失败" : "未提供 Cookie 或 session_id，实时余额不可读"}，不代表当前剩余积分`,
+            display: `初始总积分 ${totalPoints}；${auth.metadata?.sessionId ? "实时额度读取失败" : "未提供 session_id，实时余额不可读"}，不代表当前剩余积分`,
             unit: "credits",
             aside: true,
           })
@@ -684,8 +717,7 @@ export const _internal = {
   usagesFromText,
   tapUsageResponse,
   sessionIdFrom,
-  cookieFrom,
-  sessionIdFromCookie,
+  dashConfigEndId,
   dashboardQuota,
   keyFromRows,
   createPlugin,
