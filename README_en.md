@@ -1,6 +1,6 @@
 # Wuhan University MAAS for Magpie
 
-A Magpie/OpenCode plugin for Wuhan University's Large Model Service Platform (MAAS, `maas.whu.edu.cn`). An API key is required for model calls. A portal cookie is optional and is only used to read live account quota.
+A Magpie/OpenCode plugin for Wuhan University's Large Model Service Platform (MAAS, `maas.whu.edu.cn`). Model calls require an API key; the plugin imports it automatically from your `session_id` and reads live quota.
 
 ## Apply before use (required)
 
@@ -10,38 +10,32 @@ After approval, create or obtain your API key on the MAAS platform, then add and
 
 ## Install and sign in
 
-```sh
-magpie plugin add ./
-magpie plugin login whu-maas
-```
-
-Enter the approved MAAS API key in the required API-key field. Cookie is an optional password prompt. To display live quota, sign in to MAAS in your browser and export the Cookie for `maas.whu.edu.cn`. Never share a HAR containing a live Cookie or API key.
+1. Open Magpie and go to **Extensions → Plugins → Discover**.
+2. Scroll to the bottom of the Discover page and find **“Already have something to install?”**.
+3. Enter `https://github.com/miaoermua/magpie-whu-maas` and install.
+4. In Magpie, go to **Models → Providers → Add Provider** and choose **Wuhan University MAAS**.
+5. Paste the `session_id` exported from the MAAS page's localStorage `login-store` (full JSON, `session_id=…`, or bare value are all accepted). The plugin will import the API key from **Virtual Keys** and read live quota automatically.
 
 - Default provider: `whu-maas`
-- Default API base URL: `https://maas.whu.edu.cn/v1`
-- Default protocol: OpenAI-compatible Chat Completions
+- Default API base URL: `https://maas.whu.edu.cn/v1` (OpenAI-compatible Chat Completions)
 
-At sign-in, the plugin validates the key with `GET /models` using `Authorization: Bearer <API key>`. A rejected key cannot sign in. If the catalog is available, the plugin uses the account's model list; otherwise it falls back to model names visible on the public portal. To change the API base URL, configure the plugin in Magpie:
-
-```sh
-magpie plugin options magpie-whu-maas '{"baseURL":"https://maas.whu.edu.cn/v1"}'
-```
+At sign-in, the plugin validates the imported key with `GET /models` using `Authorization: Bearer <API key>`. A rejected key cannot sign in. If the catalog is available, the plugin uses the account's model list; otherwise it falls back to model names visible on the public portal. To change the API base URL, configure the plugin options in Magpie.
 
 ## Token usage and points
 
-The plugin counts OpenAI-style JSON/SSE `usage` fields while passing the response stream through unchanged. It tracks input, output, total, and cached input tokens. Per-account counts are stored in `whu-maas-usage.json` in Magpie's config directory. The ledger contains only hashed account identifiers and usage totals; it never stores API keys or Cookie values. If Magpie does not provide the plugin config directory, usage is kept in memory on the first run.
+The plugin counts OpenAI-style JSON/SSE `usage` fields while passing the response stream through unchanged. It tracks input, output, total, and cached input tokens. Per-account counts are stored in `whu-maas-usage.json` in Magpie's config directory. The ledger contains only hashed account identifiers and usage totals; it never stores API keys or session IDs. If Magpie does not provide the plugin config directory, usage is kept in memory on the first run.
 
-Live points are shown only after configuring a valid authenticated quota endpoint and its response field paths. Cookies are sent only to HTTPS URLs on `maas.whu.edu.cn`; third-party quota hosts are rejected.
+When a `session_id` is provided, the plugin automatically calls the platform dashboard callback to read live data:
 
-- `quotaURL`: quota endpoint URL; no unverified route is assumed.
-- `quotaMethod`: `GET` (default) or `POST`.
-- `quotaBody`: optional JSON request body for POST.
-- `quotaTotalPath`, `quotaRemainingPath`, `quotaSpentPath`: dot-separated paths in the quota response, such as `data.total`.
-- `totalPoints`: initial allotment, defaulting to `300` based on the user's report. If a live response contains spent or remaining points but omits the total, this value is used as the displayed total. It is never shown as the current balance, and the plugin does not invent a token-to-point conversion rate.
+- Total budget (points) and cumulative/today spend → progress bar “Spent X / Total Y (Remaining Z)”.
+- Token ceiling (e.g. 250.4M) and used tokens → platform token progress.
+- Plugin-local token totals are kept alongside it (aside).
+
+If no `session_id` is provided or the quota read fails, only the “initial points 300 (reference)” message is shown; it is not your current balance. The `totalPoints` option changes this reference value.
 
 ## Verification status
 
-The supplied HAR captured an unauthenticated session and contains no Cookie, Authorization header, chat request, or authenticated quota response. Safe unauthenticated probes confirmed that `/v1/models` and `/v1/chat/completions` reach MAAS API-key authentication and reject invalid keys, but this is not a successful model call with a valid key. The quota URL and response fields remain unconfirmed; a logged-in, credential-redacted HAR is still required to finish live quota mapping. Preserve request paths, methods, and JSON field structure, but remove all Cookie, Authorization, and API-key values before sharing.
+This version maps the platform dashboard callback (`/_dash-update-component` fields `dash-viewer-total-tokens`, `dash-viewer-today-spend`, `dash-viewer-budget`) from a logged-in HAR. The API key is imported through the **Virtual Keys** callback `keys-grid.rowData`; its row field names were not captured in the HAR, so the plugin accepts common spellings (`key`/`api_key`/`apiKey`/`token` and `status`/`state`). End-to-end verification with a live session has not been performed by the author; if the fields change, please capture a logged-in, credential-redacted HAR (keep paths, methods, and JSON field structure; remove actual `session_id`, Cookie, and API-key values).
 
 ## Development and tests
 
@@ -49,6 +43,6 @@ The supplied HAR captured an unauthenticated session and contains no Cookie, Aut
 npm test
 ```
 
-Tests use mocked fetch responses and make no credentialed MAAS requests. They cover model catalog mapping, API-key validation, token usage parsing, explicit quota field mapping, credential-free persistence, no-cookie behavior, and Cookie host restrictions.
+Tests use mocked fetch responses and make no credentialed MAAS requests. They cover model catalog mapping, API-key validation, `session_id` import, dashboard quota parsing, token usage parsing, credential-free persistence, and no-session behavior.
 
 中文说明见 [README.md](README.md)。

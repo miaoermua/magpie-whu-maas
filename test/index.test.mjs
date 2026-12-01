@@ -3,9 +3,41 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { _internal, WHUMaasPlugin } from "../index.mjs"
+import { _internal } from "../index.mjs"
 
-const { catalogEntries, createPlugin, normalizeBase, optionalQuota, usagesFromText } = _internal
+const { catalogEntries, createPlugin, dashboardQuota, keyFromRows, normalizeBase, sessionIdFrom, usagesFromText } = _internal
+
+const DASH_BODY = {
+  multi: true,
+  response: {
+    "dash-viewer-total-tokens": { children: "0 / 250.4M" },
+    "dash-viewer-today-spend": { children: "0.000积分 / 300.145积分" },
+    "dash-viewer-budget": { children: "300.000积分" },
+  },
+}
+
+function portalHandler({ rows = [], modelsStatus = 200, modelsBody = { data: [{ id: "live-model" }] }, dash = DASH_BODY } = {}) {
+  const calls = []
+  return {
+    calls,
+    fetch: async (input, init = {}) => {
+      const url = String(input)
+      const body = typeof init.body === "string" ? JSON.parse(init.body) : null
+      calls.push({ url, body, headers: new Headers(init.headers) })
+      if (body?.output === "keys-grid.rowData") {
+        return new Response(JSON.stringify({ multi: true, response: { "keys-grid": { rowData: rows } } }), { status: 200 })
+      }
+      if (typeof body?.output === "string" && body.output.startsWith("..dash-viewer")) {
+        return new Response(JSON.stringify(dash), { status: 200 })
+      }
+      if (url.endsWith("/models")) return new Response(JSON.stringify(modelsBody), { status: modelsStatus })
+      if (url.endsWith("/chat/completions")) {
+        return new Response(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }), { status: 200 })
+      }
+      return new Response("{}", { status: 200 })
+    },
+  }
+}
 
 test("normalizes base URLs and refuses insecure remote URLs", () => {
   assert.equal(normalizeBase("maas.whu.edu.cn"), "https://maas.whu.edu.cn/v1")
@@ -30,102 +62,93 @@ test("reads JSON and streaming usage fields without summing cumulative SSE event
   assert.deepEqual(usage, { input: 8, output: 3, total: 11, cached: 0 })
 })
 
-test("maps a configured quota response only from explicit paths", () => {
-  assert.deepEqual(optionalQuota({ wallet: { total: 300, remaining: 245, spent: 55 } }, {
-    quotaTotalPath: "wallet.total",
-    quotaRemainingPath: "wallet.remaining",
-    quotaSpentPath: "wallet.spent",
-  }), { limit: 300, amount: 245, usedAmount: 55 })
-  assert.equal(optionalQuota({ quota: 300 }, {}), null)
-  assert.deepEqual(optionalQuota({ wallet: { total: 40, spent: 21 } }, {
-    quotaTotalPath: "wallet.total", quotaSpentPath: "wallet.spent",
-  }), { limit: 40, amount: 19, usedAmount: 21 })
-  assert.deepEqual(optionalQuota({ wallet: { spent: 21 } }, { quotaSpentPath: "wallet.spent" }), {
-    limit: undefined, amount: undefined, usedAmount: 21,
-  })
-  assert.equal(optionalQuota({ wallet: { total: null, remaining: "" } }, {
-    quotaTotalPath: "wallet.total", quotaRemainingPath: "wallet.remaining",
-  }), null)
-  assert.deepEqual(optionalQuota({ wallet: { remaining: 275 } }, {
-    quotaRemainingPath: "wallet.remaining", defaultQuotaTotal: 300,
-  }), { limit: 300, amount: 275, usedAmount: 25 })
-  assert.equal(optionalQuota({ ok: true }, { defaultQuotaTotal: 300 }), null)
+test("extracts session ids from pasted json, cookie pairs or bare tokens", () => {
+  assert.equal(sessionIdFrom('{"session_id":"abc123def4567890"}'), "abc123def4567890")
+  assert.equal(sessionIdFrom("session_id=abc123def4567890; other=1"), "abc123def4567890")
+  assert.equal(sessionIdFrom("abc123def4567890"), "abc123def4567890")
+  assert.equal(sessionIdFrom(""), "")
+  assert.equal(sessionIdFrom("short"), "")
 })
 
-test("requires a sk- API key, keeps cookie optional and validates the key against MAAS", async () => {
-  const calls = []
-  const plugin = createPlugin({ fetch: async (url, init) => {
-    calls.push({ url: String(url), headers: new Headers(init.headers) })
-    return new Response(JSON.stringify({ data: [{ id: "model-x" }] }), { status: 200 })
-  } })
-  const method = plugin.auth.methods[0]
-  assert.equal(method.type, "api")
-  assert.equal(method.keyless, true)
-  assert.match(method.label, /API Key/)
-  assert.deepEqual(method.prompts.map((prompt) => [prompt.key, prompt.required]), [["key", true], ["cookie", false]])
-  assert.match(method.prompts[0].message, /智慧珞珈 - AI 智能体 - 大模型API申请（试用）/)
-  assert.match(method.prompts[0].validate("invalid"), /sk-/)
-  assert.equal(method.prompts[0].validate("sk-good"), undefined)
-
-  const noKey = await method.authorize({ cookie: "session=optional" })
-  assert.equal(noKey.type, "failed")
-  assert.equal(calls.length, 0)
-
-  const ok = await method.authorize({ key: "sk-good", cookie: "session=redacted" })
-  assert.equal(ok.type, "success")
-  assert.equal(ok.key, "sk-good")
-  assert.deepEqual(ok.metadata, { cookie: "session=redacted" })
-  assert.equal(calls[0].url, "https://maas.whu.edu.cn/v1/models")
-  assert.equal(calls[0].headers.get("authorization"), "Bearer sk-good")
+test("parses dashboard quota strings from the portal", () => {
+  const quota = dashboardQuota(DASH_BODY)
+  assert.equal(quota.limit, 300)
+  assert.equal(quota.usedAmount, 300.145)
+  assert.equal(quota.amount, 0)
+  assert.equal(quota.usedTokens, 0)
+  assert.equal(quota.tokenLimit, 250_400_000)
+  assert.equal(dashboardQuota({ response: {} }), null)
 })
 
-test("rejects an invalid API key without preserving the optional cookie", async () => {
-  const plugin = createPlugin({ fetch: async () => new Response(JSON.stringify({ error: { code: "token_not_found_in_db" } }), { status: 401 }) })
-  const result = await plugin.auth.methods[0].authorize({ key: "sk-invalid", cookie: "private-session-cookie" })
-  assert.equal(result.type, "failed")
-  assert.match(result.error, /HTTP 401/)
-  assert.equal(JSON.stringify(result).includes("private-session-cookie"), false)
+test("picks the first usable sk- key from the keys grid", () => {
+  assert.equal(keyFromRows([
+    { key: "sk-b", status: "revoked" },
+    { key: "sk-a", status: "active" },
+    { key: "nope" },
+  ]), "sk-a")
+  assert.equal(keyFromRows([{ key: "sk-only" }]), "sk-only")
+  assert.equal(keyFromRows([{ api_key: "sk-alt" }]), "sk-alt")
+  assert.equal(keyFromRows([{ key: "sk-x", status: "revoked" }]), "")
+  assert.equal(keyFromRows([{ key: "sk-x", status: "deleted" }]), "")
+  assert.equal(keyFromRows([{ key: "not-sk" }]), "")
+  assert.equal(keyFromRows([]), "")
 })
 
-test("captures token usage and fetches only a same-origin configured quota URL", async () => {
-  const requested = []
-  const fakeFetch = async (input, init = {}) => {
-    requested.push({ url: String(input), headers: new Headers(init.headers), body: init.body })
-    if (String(input).endsWith("/models")) {
-      return new Response(JSON.stringify({ data: [{ id: "live-model" }] }), { status: 200 })
-    }
-    if (String(input).endsWith("/quota")) {
-      return new Response(JSON.stringify({ data: { total: 300, remaining: 270, spent: 30 } }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }), { status: 200 })
-  }
-  const plugin = createPlugin({
-    fetch: fakeFetch,
-    quotaURL: "https://maas.whu.edu.cn/quota",
-    quotaTotalPath: "data.total",
-    quotaRemainingPath: "data.remaining",
-    quotaSpentPath: "data.spent",
-  })
-  const auth = { type: "api", key: "test-key", metadata: { cookie: "session=redacted" } }
+test("imports the API key from a session and stores it as the account key", async () => {
+  const portal = portalHandler({ rows: [{ key: "sk-imported", status: "active" }] })
+  const plugin = createPlugin({ fetch: portal.fetch })
+  const result = await plugin.auth.methods[0].authorize({ session: "session_id=Abc123_-~Def456789" })
+  assert.equal(result.type, "success")
+  assert.equal(result.key, "sk-imported")
+  assert.deepEqual(result.metadata, { sessionId: "Abc123_-~Def456789" })
+  assert.equal(portal.calls[0].body.output, "keys-grid.rowData")
+  assert.equal(portal.calls[0].body.state[1].value.session_id, "Abc123_-~Def456789")
+  assert.equal(portal.calls[1].url, "https://maas.whu.edu.cn/v1/models")
+  assert.equal(portal.calls[1].headers.get("authorization"), "Bearer sk-imported")
+})
+
+test("fails sign-in without a session, with no keys, or with a rejected key", async () => {
+  const none = createPlugin({ fetch: portalHandler().fetch })
+  assert.equal((await none.auth.methods[0].authorize({})).type, "failed")
+
+  const noKeys = createPlugin({ fetch: portalHandler({ rows: [{ key: "sk-x", status: "revoked" }] }).fetch })
+  const failed = await noKeys.auth.methods[0].authorize({ session: "Abc123_-~Def456789" })
+  assert.equal(failed.type, "failed")
+  assert.match(failed.error, /虚拟密钥/)
+
+  const rejected = createPlugin({ fetch: portalHandler({ rows: [{ key: "sk-bad" }], modelsStatus: 401 }).fetch })
+  const denied = await rejected.auth.methods[0].authorize({ session: "Abc123_-~Def456789" })
+  assert.equal(denied.type, "failed")
+  assert.match(denied.error, /HTTP 401/)
+})
+
+test("signs model requests with the imported key and reports live points and token progress", async () => {
+  const portal = portalHandler({ rows: [{ key: "sk-imported" }] })
+  const plugin = createPlugin({ fetch: portal.fetch })
+  const auth = { type: "api", key: "sk-imported", metadata: { sessionId: "Abc123_-~Def456789" } }
   const hooks = await plugin.auth.loader(async () => auth)
   const response = await hooks.fetch("https://maas.whu.edu.cn/v1/chat/completions", {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer wrong-key" },
+    headers: { "content-type": "application/json", authorization: "Bearer wrong" },
     body: JSON.stringify({ model: "live-model", messages: [] }),
   })
   assert.equal(response.status, 200)
-  assert.equal(requested[0].headers.get("authorization"), "Bearer test-key")
-  assert.match(await response.text(), /\"total_tokens\":15/)
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(portal.calls.at(-1).headers.get("authorization"), "Bearer sk-imported")
+  assert.match(await response.text(), /total_tokens/)
 
   const usage = await plugin.auth.usage(async () => auth)
-  assert.equal(usage.plan, "武汉大学 MAAS")
-  assert.match(usage.windows[0].display, /已消费 30 \/ 总积分 300/)
-  assert.match(usage.windows[1].display, /15 tokens/)
-  assert.ok(requested.some((r) => r.url === "https://maas.whu.edu.cn/quota" && r.headers.get("cookie") === "session=redacted"))
-
-  const models = await plugin.provider.models({ models: {} }, { auth })
-  assert.deepEqual(Object.keys(models), ["live-model"])
+  const [points, tokens, local] = usage.windows
+  assert.equal(points.name, "MAAS 积分")
+  assert.ok(points.used > 99)
+  assert.equal(points.limit, 300)
+  assert.match(points.display, /已消费 300\.145 \/ 总积分 300/)
+  assert.equal(tokens.limit, 250_400_000)
+  assert.equal(tokens.amount, 0)
+  assert.match(local.display, /tokens/)
+  const dash = portal.calls.find((call) => typeof call.body?.output === "string" && call.body.output.startsWith("..dash-viewer"))
+  assert.ok(dash)
+  assert.equal(dash.url, "https://maas.whu.edu.cn/_dash-update-component")
+  assert.equal(dash.body.state[0].value.session_id, "Abc123_-~Def456789")
 })
 
 test("taps fragmented SSE usage while passing all stream bytes through unchanged", async () => {
@@ -186,7 +209,7 @@ test("persists token totals without writing the API key to the ledger", async ()
   }
 })
 
-test("without a cookie, shows the 300-point grant as reference and does not probe quota", async () => {
+test("without a session, shows the 300-point grant as reference and does not probe quota", async () => {
   const calls = []
   const plugin = createPlugin({ fetch: async (url, init) => {
     calls.push({ url: String(url), headers: new Headers(init?.headers) })
@@ -197,15 +220,4 @@ test("without a cookie, shows the 300-point grant as reference and does not prob
   assert.match(usage.windows[0].display, /初始总积分 300/)
   assert.match(usage.windows[0].display, /不代表当前剩余积分/)
   assert.equal(usage.windows[0].balance, undefined)
-})
-
-test("never sends the optional cookie to a non-MAAS quota host", async () => {
-  const calls = []
-  const plugin = createPlugin({
-    fetch: async (url, init) => { calls.push({ url: String(url), headers: new Headers(init?.headers) }); return new Response("{}") },
-    quotaURL: "https://example.org/quota",
-  })
-  const auth = { type: "api", key: "test-key", metadata: { cookie: "secret=redacted" } }
-  await plugin.auth.usage(async () => auth)
-  assert.equal(calls.length, 0)
 })

@@ -8,6 +8,18 @@ const PORTAL = "https://maas.whu.edu.cn/"
 const REQUEST_TIMEOUT_MS = 30_000
 const USAGE_TTL_MS = 30_000
 const DEFAULT_TOTAL_POINTS = 300
+const DASHBOARD_OUTPUT = "..dash-viewer-trend-chart.figure...dash-viewer-model-pie.figure...dash-viewer-token-bar.figure...dash-viewer-total-tokens.children...dash-viewer-today-spend.children...dash-viewer-budget.children...dash-viewer-announcements.children...dash-viewer-models-table.children...dash-viewer-model-table.children.."
+const DASHBOARD_OUTPUTS = [
+  ["dash-viewer-trend-chart", "figure"],
+  ["dash-viewer-model-pie", "figure"],
+  ["dash-viewer-token-bar", "figure"],
+  ["dash-viewer-total-tokens", "children"],
+  ["dash-viewer-today-spend", "children"],
+  ["dash-viewer-budget", "children"],
+  ["dash-viewer-announcements", "children"],
+  ["dash-viewer-models-table", "children"],
+  ["dash-viewer-model-table", "children"],
+].map(([id, property]) => ({ id, property }))
 
 // Public model names observed on the unauthenticated WHU portal in the supplied
 // HAR. The account-scoped catalog API, when reachable, always takes precedence.
@@ -227,24 +239,83 @@ function tapUsageResponse(response, model, streamRequested, record) {
   return new Response(stream, { status: response.status, statusText: response.statusText, headers })
 }
 
-function readJsonPath(value, path) {
-  if (!path) return undefined
-  return String(path).split(".").reduce((v, key) => v == null ? undefined : v[key], value)
+function sessionIdFrom(value) {
+  const raw = String(value ?? "").trim()
+  if (!raw) return ""
+  if (raw.startsWith("{")) {
+    try {
+      const candidate = String(JSON.parse(raw)?.session_id ?? "").trim()
+      if (candidate) return candidate
+    } catch {}
+  }
+  const named = raw.match(/(?:^|[;,\s"']+)session_id["']?\s*[:=]\s*["']?([^;"'\s,}]+)/i)
+  if (named) return decodeURIComponent(named[1]).trim()
+  if (/^[A-Za-z0-9._~+/=-]{16,256}$/.test(raw)) return raw
+  return ""
 }
 
-function optionalQuota(body, options) {
-  const reportedLimit = nonNegativeNumber(readJsonPath(body, options.quotaTotalPath))
-  const remaining = nonNegativeNumber(readJsonPath(body, options.quotaRemainingPath))
-  const spent = nonNegativeNumber(readJsonPath(body, options.quotaSpentPath))
-  if ([reportedLimit, remaining, spent].every((value) => value === undefined)) return null
-  // WHU currently grants 300 points by user report. Use that known grant only
-  // when a live response contains spent/remaining points but no total field.
-  const limit = reportedLimit ?? (remaining !== undefined || spent !== undefined
-    ? nonNegativeNumber(options.defaultQuotaTotal)
-    : undefined)
-  const amount = remaining ?? (limit !== undefined && spent !== undefined ? Math.max(0, limit - spent) : undefined)
-  const usedAmount = spent ?? (limit !== undefined && amount !== undefined ? Math.max(0, limit - amount) : undefined)
-  return { limit, amount, usedAmount }
+function pointsOf(text) {
+  const match = String(text ?? "").replace(/,/g, "").match(/(-?\d+(?:\.\d+)?)/)
+  return match ? nonNegativeNumber(match[1]) : undefined
+}
+
+function tokenCountOf(text) {
+  const match = String(text ?? "").replace(/,/g, "").trim().match(/^(-?\d+(?:\.\d+)?)(?:\s*([KMB]))?(?:\s*\/|\s*$)/i)
+  if (!match) return undefined
+  const scale = { K: 1e3, M: 1e6, B: 1e9 }[match[2]?.toUpperCase()] ?? 1
+  return nonNegativeNumber(Number(match[1]) * scale)
+}
+
+function dashboardQuota(response) {
+  const body = response?.response ?? response ?? {}
+  const tokens = String(body["dash-viewer-total-tokens"]?.children ?? "")
+  const spend = String(body["dash-viewer-today-spend"]?.children ?? "")
+  const budget = pointsOf(body["dash-viewer-budget"]?.children)
+  const [usedText, limitText] = tokens.split("/")
+  const [todayText, totalSpendText] = spend.split("/")
+  const usedTokens = tokenCountOf(usedText)
+  const tokenLimit = tokenCountOf(limitText)
+  const todaySpend = pointsOf(todayText)
+  const spent = pointsOf(totalSpendText)
+  if ([budget, spent, todaySpend, usedTokens, tokenLimit].every((value) => value === undefined)) return null
+  const limit = budget ?? DEFAULT_TOTAL_POINTS
+  const usedAmount = spent ?? 0
+  return {
+    limit,
+    amount: Math.max(0, limit - usedAmount),
+    usedAmount,
+    todaySpend,
+    usedTokens,
+    tokenLimit,
+  }
+}
+
+function keyFromRows(rows) {
+  const list = Array.isArray(rows) ? rows : []
+  // The exact rowData column names are not captured in the HAR, so accept the
+  // common spellings for the key value and treat only clearly dead keys as unusable.
+  const keyOf = (row) => {
+    if (!row || typeof row !== "object") return ""
+    for (const field of ["key", "api_key", "apiKey", "token"]) {
+      const value = row[field]
+      if (typeof value === "string" && value.trim().startsWith("sk-")) return value.trim()
+    }
+    return ""
+  }
+  const dead = (row) => /^(revoked|deleted|expired|disabled)$/i.test(String(row?.status ?? row?.state ?? ""))
+  const chosen = list.find((row) => keyOf(row) && !dead(row))
+  return chosen ? keyOf(chosen) : ""
+}
+
+function dashRequest(output, outputs, inputs, state) {
+  return {
+    output,
+    outputs,
+    inputs,
+    state,
+    changedPropIds: [],
+    parsedChangedPropsIds: [],
+  }
 }
 
 function createPlugin(options = {}, directory) {
@@ -308,35 +379,49 @@ function createPlugin(options = {}, directory) {
     await persistLedger()
   }
 
+  async function portalJson(output, outputs, inputs, state) {
+    const response = await fetchImpl(new URL("/_dash-update-component", PORTAL), {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/json" },
+      body: JSON.stringify(dashRequest(output, outputs, inputs, state)),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      redirect: "error",
+    })
+    if (!response.ok) return null
+    return response.json()
+  }
+
+  async function importKey(sessionId) {
+    const body = await portalJson(
+      "keys-grid.rowData",
+      { id: "keys-grid", property: "rowData" },
+      [
+        { id: "keys-refresh-signal", property: "data", value: {} },
+        { id: "keys-search-btn", property: "n_clicks", value: null },
+        { id: "keys-search-input", property: "n_submit", value: null },
+      ],
+      [
+        { id: "keys-search-input", property: "value", value: "" },
+        { id: "login-store", property: "data", value: { session_id: sessionId } },
+      ],
+    )
+    return keyFromRows(body?.response?.["keys-grid"]?.rowData)
+  }
+
   async function fetchQuota(auth) {
-    const cookie = typeof auth?.metadata?.cookie === "string" ? auth.metadata.cookie.trim() : ""
-    const quotaURL = typeof options.quotaURL === "string" ? options.quotaURL.trim() : ""
-    if (!cookie || !quotaURL) return null
-    let parsed
-    try {
-      parsed = new URL(quotaURL, PORTAL)
-      // Never forward the user's portal cookie to a third-party host.
-      if (parsed.protocol !== "https:" || parsed.hostname !== "maas.whu.edu.cn") return null
-    } catch {
-      return null
-    }
+    const sessionId = sessionIdFrom(auth?.metadata?.sessionId)
+    if (!sessionId) return null
     const cacheKey = accountKey(auth)
     const hit = quotaCache.get(cacheKey)
     if (hit && Date.now() - hit.at < USAGE_TTL_MS) return hit.value
     try {
-      const response = await fetchImpl(parsed, {
-        method: options.quotaMethod === "POST" ? "POST" : "GET",
-        headers: {
-          accept: "application/json",
-          cookie,
-          ...(options.quotaMethod === "POST" ? { "content-type": "application/json" } : {}),
-        },
-        ...(options.quotaMethod === "POST" && options.quotaBody ? { body: JSON.stringify(options.quotaBody) } : {}),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        redirect: "error",
-      })
-      if (!response.ok) return null
-      const quota = optionalQuota(await response.json(), { ...options, defaultQuotaTotal: totalPoints })
+      const body = await portalJson(
+        DASHBOARD_OUTPUT,
+        DASHBOARD_OUTPUTS,
+        [{ id: "page-store", property: "data", value: { page: "dashboard", nav_id: 6 } }],
+        [{ id: "login-store", property: "data", value: { session_id: sessionId } }],
+      )
+      const quota = dashboardQuota(body)
       if (quota) quotaCache.set(cacheKey, { at: Date.now(), value: quota })
       return quota
     } catch {
@@ -358,31 +443,24 @@ function createPlugin(options = {}, directory) {
       provider: PROVIDER,
       methods: [{
         type: "api",
-        label: "武汉大学 MAAS API Key",
-        placeholder: "必填：在 MAAS 平台创建的 API Key",
-        // keyless makes both fields explicit: the API key remains required,
-        // while the optional portal Cookie is saved only as metadata.
+        label: "武汉大学 MAAS 会话",
         keyless: true,
-        prompts: [
-          {
-            type: "password",
-            key: "key",
-            required: true,
-            message: "请先在智慧珞珈 - AI 智能体 - 大模型API申请（试用）获批，再填写 MAAS API Key（通常以 sk- 开头）",
-            validate: (value) => (String(value ?? "").trim().startsWith("sk-") ? undefined : "必须填写有效格式的 MAAS API Key（sk-…）"),
-          },
-          {
-            type: "password",
-            key: "cookie",
-            required: false,
-            message: "可选：登录 MAAS 后导出的 maas.whu.edu.cn Cookie（仅用于查询实时额度，不影响模型调用）",
-          },
-        ],
+        prompts: [{
+          type: "password",
+          key: "session",
+          required: true,
+          message: "请先在智慧珞珈 - AI 智能体 - 大模型API申请（试用）获批。然后粘贴 MAAS 浏览器本地存储 login-store 里的 session_id，插件会自动导入 API Key 并读取额度",
+        }],
         async authorize(inputs = {}) {
-          const key = String(inputs.key ?? "").trim()
-          if (!key.startsWith("sk-") || key.length > 4096) {
-            return { type: "failed", error: "MAAS API Key 必填，并应以 sk- 开头" }
+          const sessionId = sessionIdFrom(inputs.session ?? inputs.cookie)
+          if (!sessionId) return { type: "failed", error: "请粘贴 MAAS 的 session_id" }
+          let key = ""
+          try {
+            key = await importKey(sessionId)
+          } catch (error) {
+            return { type: "failed", error: `无法从会话导入 API Key：${error?.message || "网络错误"}` }
           }
+          if (!key) return { type: "failed", error: "会话里没有可用的 API Key。请先在 MAAS「虚拟密钥」页面确认已创建密钥，并重新导出 session_id" }
           let response
           try {
             response = await fetchImpl(`${baseURL}/models`, {
@@ -391,26 +469,14 @@ function createPlugin(options = {}, directory) {
               redirect: "error",
             })
           } catch (error) {
-            return { type: "failed", error: `无法验证 MAAS API Key：${error?.message || "网络错误"}` }
-          }
-          if (response.status === 401 || response.status === 403) {
-            await response.body?.cancel().catch(() => {})
-            return { type: "failed", error: `MAAS 拒绝此 API Key（HTTP ${response.status}）` }
+            return { type: "failed", error: `已导入 API Key，但无法验证：${error?.message || "网络错误"}` }
           }
           if (!response.ok) {
             await response.body?.cancel().catch(() => {})
-            return { type: "failed", error: `MAAS API 返回 HTTP ${response.status}` }
+            return { type: "failed", error: `导入的 API Key 被 MAAS 拒绝（HTTP ${response.status}）` }
           }
           await response.body?.cancel().catch(() => {})
-          const cookie = String(inputs.cookie ?? "").trim()
-          return {
-            type: "success",
-            key,
-            metadata: {
-              ...(cookie ? { cookie } : {}),
-              ...(inputs.accountId ? { accountId: String(inputs.accountId) } : {}),
-            },
-          }
+          return { type: "success", key, metadata: { sessionId } }
         },
       }],
       async loader(getAuth) {
@@ -452,30 +518,42 @@ function createPlugin(options = {}, directory) {
         await loadLedger()
         const state = accountState(auth)
         const quota = await fetchQuota(auth)
-        const windows = [{
-          name: "Token 用量（本插件累计）",
-          amount: state.totalTokens,
-          display: `${state.totalTokens.toLocaleString("zh-CN")} tokens（输入 ${state.inputTokens.toLocaleString("zh-CN")}，输出 ${state.outputTokens.toLocaleString("zh-CN")}，缓存输入 ${state.cachedTokens.toLocaleString("zh-CN")}；${state.requests} 次请求）`,
-          unit: "tokens",
-          aside: true,
-        }]
+        const fmt = (value) => Number(value ?? 0).toLocaleString("zh-CN")
+        const windows = []
         if (quota) {
-          windows.unshift({
-            name: "MAAS 实时积分",
-            ...(quota.usedAmount !== undefined && quota.limit > 0 ? { used: (quota.usedAmount / quota.limit) * 100 } : {}),
-            ...(quota.amount !== undefined ? { amount: quota.amount } : {}),
-            ...(quota.limit !== undefined ? { limit: quota.limit } : {}),
-            ...(quota.usedAmount !== undefined ? { display: `已消费 ${quota.usedAmount} / 总积分 ${quota.limit ?? "未知"}（剩余 ${quota.amount ?? "未知"}）` } : { display: `剩余 ${quota.amount ?? "未知"} / 总积分 ${quota.limit ?? "未知"}` }),
+          windows.push({
+            name: "MAAS 积分",
+            ...(quota.limit > 0 ? { used: (quota.usedAmount / quota.limit) * 100 } : {}),
+            amount: quota.usedAmount,
+            limit: quota.limit,
+            display: `已消费 ${fmt(quota.usedAmount)} / 总积分 ${fmt(quota.limit)}（剩余 ${fmt(quota.amount)}）`,
             unit: "credits",
           })
+          if (quota.tokenLimit !== undefined) {
+            windows.push({
+              name: "Token 用量（平台）",
+              ...(quota.tokenLimit > 0 && quota.usedTokens !== undefined ? { used: (quota.usedTokens / quota.tokenLimit) * 100 } : {}),
+              ...(quota.usedTokens !== undefined ? { amount: quota.usedTokens } : {}),
+              limit: quota.tokenLimit,
+              display: `${fmt(quota.usedTokens)} / ${fmt(quota.tokenLimit)} tokens（平台统计）`,
+              unit: "tokens",
+            })
+          }
         } else {
-          windows.unshift({
+          windows.push({
             name: "MAAS 初始积分（参考）",
-            display: `初始总积分 ${totalPoints}；${auth.metadata?.cookie ? "实时额度接口未配置或读取失败" : "未提供 Cookie，实时余额不可读"}，不代表当前剩余积分`,
+            display: `初始总积分 ${totalPoints}；${auth.metadata?.sessionId ? "实时额度读取失败" : "未提供 session_id，实时余额不可读"}，不代表当前剩余积分`,
             unit: "credits",
             aside: true,
           })
         }
+        windows.push({
+          name: "Token 用量（本插件累计）",
+          amount: state.totalTokens,
+          display: `${fmt(state.totalTokens)} tokens（输入 ${fmt(state.inputTokens)}，输出 ${fmt(state.outputTokens)}，缓存输入 ${fmt(state.cachedTokens)}；${state.requests} 次请求）`,
+          unit: "tokens",
+          aside: true,
+        })
         return { plan: "武汉大学 MAAS", windows }
       },
     },
@@ -517,7 +595,8 @@ export const _internal = {
   usageFromPayload,
   usagesFromText,
   tapUsageResponse,
-  optionalQuota,
-  readJsonPath,
+  sessionIdFrom,
+  dashboardQuota,
+  keyFromRows,
   createPlugin,
 }
