@@ -13,8 +13,10 @@ After approval, create or obtain your API key on the MAAS platform, then add and
 1. Open Magpie and go to **Extensions → Plugins → Discover**.
 2. Scroll to the bottom of the Discover page and find **“Already have something to install?”**.
 3. Enter `https://github.com/miaoermua/magpie-whu-maas` and install.
-4. In Magpie, go to **Models → Providers → Add Provider** and choose **Wuhan University MAAS**.
-5. Choose a sign-in method:
+4. **First sign-in:** go to **Extensions → Plugins → Installed**, find **Wuhan University MAAS**, and click **Sign in**. Then choose a sign-in method.
+5. You can also use the original entry point: go to **Models → Providers → Add Provider**, choose **Wuhan University MAAS**, and select a sign-in method.
+
+The `session_id` is submitted only as the login state for a MAAS Dash callback; the plugin does not read browser data or automatically run local commands.
 
 ### Option 1: Sign in with `session_id` (recommended; imports the API key)
 
@@ -35,6 +37,8 @@ Copy an API key from the MAAS **Virtual Keys** page and choose **Direct API Key*
 - Default API base URL: `https://maas.whu.edu.cn/v1` (OpenAI-compatible Chat Completions)
 
 To change the API base URL, configure the plugin options in Magpie.
+
+---
 
 ## Token usage and points
 
