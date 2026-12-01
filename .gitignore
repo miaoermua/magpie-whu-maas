@@ -1,0 +1,3 @@
+# Local MAAS usage ledger (normally stored under Magpie's config directory)
+whu-maas-usage.json
+whu-maas-usage.json.*.tmp
