@@ -52,7 +52,61 @@ test("maps OpenAI-compatible model catalogs", () => {
   const models = Object.fromEntries(catalogEntries({ data: [{ id: "model-a", name: "Model A", context_length: 64000 }] }))
   assert.equal(models["model-a"].name, "Model A")
   assert.equal(models["model-a"].limit.context, 64000)
-  assert.equal(models["model-a"].limit.output, 16384)
+  // The catalog said nothing about the output side, so the plugin says nothing
+  // either: Magpie reports it as unknown rather than being handed a floor.
+  assert.equal(models["model-a"].limit.output, undefined)
+})
+
+test("reads max_input_tokens, which is all MAAS declares", () => {
+  const models = Object.fromEntries(catalogEntries({
+    data: [{ id: "qwen-27b", max_input_tokens: 262144, max_output_tokens: 262144 }],
+  }))
+  assert.deepEqual(models["qwen-27b"].limit, { context: 262144, output: 262144 })
+})
+
+test("leaves every capability out when the catalog lists none", () => {
+  const models = Object.fromEntries(catalogEntries({ data: [{ id: "bare-model" }] }))
+  assert.equal(models["bare-model"].limit, undefined)
+  assert.equal(models["bare-model"].capabilities, undefined)
+  assert.equal(models["bare-model"].reasoning, undefined)
+})
+
+test("seeded models claim no window or capability of their own", () => {
+  const seeded = _internal.defaultModels()
+  for (const model of Object.values(seeded)) {
+    assert.equal(model.limit, undefined)
+    assert.equal(model.reasoning, undefined)
+  }
+})
+
+test("a fallback corrects only the fields it names, and keeps every model", () => {
+  const resolved = {
+    "deepseek-flash": {
+      id: "deepseek-flash",
+      name: "deepseek-flash",
+      limit: { context: 1_048_576, output: 393_216 },
+      capabilities: { reasoning: true, attachment: true, toolcall: true, input: { text: true, image: true }, output: { text: true } },
+    },
+    "glm-5.3": { id: "glm-5.3", name: "glm-5.3", limit: { context: 1_000_000, output: 131_072 } },
+  }
+  const out = _internal.applyFallback(resolved)
+  // The window is replaced with what MAAS declares.
+  assert.deepEqual(out["deepseek-flash"].limit, { context: 262_144, output: 262_144 })
+  // Everything the fallback does not name survives untouched.
+  assert.deepEqual(out["deepseek-flash"].capabilities, resolved["deepseek-flash"].capabilities)
+  // A model the table does not name is handed back as it was, never dropped.
+  assert.deepEqual(out["glm-5.3"], resolved["glm-5.3"])
+  assert.deepEqual(Object.keys(out).sort(), ["deepseek-flash", "glm-5.3"])
+})
+
+test("no fallback claims a capability or a window it has no source for", () => {
+  for (const [id, spec] of Object.entries(_internal.FALLBACK_SPECS)) {
+    assert.equal(typeof spec.source, "string", `${id} records where its numbers came from`)
+    assert.deepEqual(Object.keys(spec).sort(), ["limit", "source"], `${id} carries a window and a source, nothing else`)
+    for (const value of Object.values(spec.limit)) {
+      assert.ok(Number.isFinite(value) && value > 0, `${id} names a real token count`)
+    }
+  }
 })
 
 test("reads JSON and streaming usage fields without summing cumulative SSE events", () => {
@@ -63,6 +117,17 @@ test("reads JSON and streaming usage fields without summing cumulative SSE event
     "",
   ].join("\n"))
   assert.deepEqual(usage, { input: 8, output: 3, total: 11, cached: 0 })
+})
+
+test("qwen-27b carries what the deployment serves, not what it advertises", () => {
+  // MAAS advertises 262144/262144 for this model but rejects any request whose
+  // prompt plus output passes 131072. Carrying the advertised figure would
+  // produce requests the endpoint answers with an error, so the measured
+  // window is what the fallback records.
+  const spec = _internal.FALLBACK_SPECS["qwen-27b"]
+  assert.deepEqual(spec.limit, { context: 131_072, output: 131_072 })
+  assert.match(spec.source, /131072/)
+  assert.match(spec.source, /declares 262144/)
 })
 
 

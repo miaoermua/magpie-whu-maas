@@ -38,6 +38,85 @@ const SEED_MODELS = [
   "qwen4-max",
 ]
 
+// What Magpie alone gets wrong for a MAAS model ID, and nothing else. Magpie
+// already resolves a model from its ID against models.dev and its own catalog,
+// and that answer is used wherever it is right. This table covers only the two
+// ways it goes wrong here, and each entry says where its numbers came from so a
+// later reader can tell a measurement from a guess:
+//
+//   1. MAAS serves a model ID models.dev does not list (qwen-27b): Magpie says
+//      unknown, and this says what MAAS's own deployment actually serves.
+//   2. A short ID collides with a cloud flagship on models.dev (deepseek-flash
+//      resolves to the V4.1 Flash 1017 cloud entry: 1M in, 384k out, vision
+//      on). MAAS runs its own deployment, so models.dev carries the vendor's
+//      public ceiling, not this deployment's limit.
+//
+// What these numbers are, and what they are not:
+//
+//   - MAAS /v1/models declares max_input_tokens / max_output_tokens, but it is
+//     not a reliable statement of what the deployment serves. qwen-27b is
+//     declared 262144/262144 and rejects any request whose prompt plus output
+//     exceeds 131072. So a declared value is a starting point, not proof.
+//   - Where the deployment could be probed on 2026-12-02, the entry records
+//     what the endpoint accepted, not what it advertised.
+//   - Nothing here is a vendor's published figure. A vendor number describes a
+//     different deployment and is only mentioned to say why it was not used.
+//
+// Only windows are listed. Vision and reasoning are deliberately left out:
+// once a window is given, Magpie keeps models.dev's answer for the rest, and a
+// capability this table cannot source is better reported as what it is than
+// quietly overwritten with a guess.
+//
+// Fields left out are unknown on purpose, not "use a safe default": a floor
+// such as 128K would pass a guess off as a measurement. A model missing from
+// this table keeps whatever Magpie resolved.
+const FALLBACK_SPECS = {
+  // models.dev has no qwen-27b entry. MAAS declares 262144/262144, but the
+  // deployment answers "max_model_len=max_total_tokens=131072" for anything
+  // larger, so the window is what it serves rather than what it advertises.
+  //
+  // Both numbers are 131072 because MAAS counts prompt and reply against one
+  // budget: "max_total_tokens" is the same 131072 either side. Setting output
+  // equal to context says exactly that, and Magpie still reserves room for the
+  // prompt on its own (max_tokens = context - prompt - 1024), so a request
+  // built from this lands inside what the endpoint accepts.
+  "qwen-27b": {
+    source: "MAAS declares 262144/262144; the endpoint serves 131072 (rejected 131073 on 2026-12-02)",
+    limit: { context: 131_072, output: 131_072 },
+  },
+  // models.dev's match is the DeepSeek cloud entry (1M / 384k); MAAS declares
+  // 262144/262144 and accepted max_tokens=262144, so the deployment's own
+  // declaration is what is served here.
+  "deepseek-flash": {
+    source: "MAAS declares 262144/262144 and accepted it on 2026-12-02; models.dev's match is the cloud V4.1 Flash 1017 spec",
+    limit: { context: 262_144, output: 262_144 },
+  },
+  // models.dev's match is the cloud Qwen Flash entry (1M window). MAAS
+  // declares 262144 and rejected 262145, so the deployment's window is 262144.
+  "qwen-flash": {
+    source: "MAAS declares 262144/262144 and rejected 262145 on 2026-12-02; models.dev's match is the cloud Qwen Flash spec",
+    limit: { context: 262_144, output: 262_144 },
+  },
+  // models.dev's 512k output is above what MAAS declares for its deployment.
+
+  "minimax-m3": {
+    source: "MAAS /v1/models declares 1000000/128000; models.dev's 512k output exceeds it",
+    limit: { context: 1_000_000, output: 128_000 },
+  },
+}
+
+// applyFallback layers a table entry over what Magpie resolved, field by field,
+// so a model keeps everything the entry does not name. The whole list is
+// returned: a models hook that drops one is read as a vendor that no longer
+// serves it, and that model would leave the list.
+function applyFallback(models) {
+  return Object.fromEntries(Object.entries(models).map(([id, model]) => {
+    const fallback = FALLBACK_SPECS[id]
+    if (!fallback?.limit) return [id, model]
+    return [id, { ...model, limit: { ...(model.limit ?? {}), ...fallback.limit } }]
+  }))
+}
+
 function normalizeBase(value) {
   const raw = typeof value === "string" && value.trim() ? value.trim() : DEFAULT_BASE
   const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
@@ -51,15 +130,13 @@ function normalizeBase(value) {
   return url.toString().replace(/\/$/, "")
 }
 
+// Magpie resolves context/output/vision/reasoning itself: first the model ID
+// against models.dev, then its own catalog. The plugin must not invent a
+// window or an output cap it was never told: an unknown capability stays
+// unknown so `magpie model spec` can say so and the user can set it. Only
+// the fields MAAS actually declares are passed along, by catalogEntries.
 function defaultModels() {
-  return Object.fromEntries(SEED_MODELS.map((id) => [id, {
-    id,
-    name: id,
-    limit: { context: 128_000, output: 16_384 },
-    reasoning: true,
-    tool_call: true,
-    modalities: { input: ["text"], output: ["text"] },
-  }]))
+  return Object.fromEntries(SEED_MODELS.map((id) => [id, { id, name: id }]))
 }
 
 function catalogEntries(body) {
@@ -67,17 +144,46 @@ function catalogEntries(body) {
   return list.flatMap((item) => {
     const id = typeof item === "string" ? item : item?.id ?? item?.name
     if (typeof id !== "string" || !id.trim()) return []
-    const context = Number(item?.context_length ?? item?.context_window ?? item?.context)
+    // MAAS declares max_input_tokens / max_output_tokens. Magpie reads a
+    // vendor list's context_length, which this endpoint never sends, so the
+    // input side is handed over as limit.context.
+    //
+    // The two do not mean the same thing. LiteLLM defines max_input_tokens as
+    // the input side and max_tokens as a legacy field, and neither is the
+    // shared window Magpie wants; MAAS does not send max_tokens at all. So this
+    // is a compatibility mapping grounded in what MAAS's deployment does, not a
+    // conversion the field definitions guarantee:
+    //
+    //   - Magpie's limit.context is the whole window, prompt and reply
+    //     together. It builds a request as max_tokens = context - prompt -
+    //     1024, capped by limit.output (measured on 2026-12-02 by logging what
+    //     the gateway sent upstream).
+    //   - max_input_tokens is the prompt side alone by definition. This mapping
+    //     holds only because MAAS's own backend counts prompt and reply as one
+    //     budget (qwen-27b answers "max_model_len=max_total_tokens=131072").
+    //     A deployment that split them would be overstated by this mapping.
+    //
+    // It is also not what the deployment necessarily serves: qwen-27b
+    // advertises 262144 and rejects anything past 131072.
+    //
+    // So it is used only as a starting point, and only for what the endpoint
+    // actually sent: Magpie's own resolution and FALLBACK_SPECS still have the
+    // last word, and a number that turns out to be too high costs a rejected
+    // request rather than a wrong answer. A field the endpoint left out is left
+    // out here too, so an unknown capability stays unknown instead of being
+    // handed a guess. MAAS publishes no vision or reasoning field, so neither
+    // is claimed.
+    const context = Number(item?.context_length ?? item?.max_input_tokens ?? item?.context_window ?? item?.context)
     const output = Number(item?.max_output_tokens ?? item?.max_tokens)
+    const limit = {
+      ...(Number.isFinite(context) && context > 0 ? { context } : {}),
+      ...(Number.isFinite(output) && output > 0 ? { output } : {}),
+    }
     return [[id, {
       ...defaultModels()[id],
       id,
       name: item?.name ?? item?.display_name ?? id,
-      limit: {
-        context: Number.isFinite(context) && context > 0 ? context : 128_000,
-        output: Number.isFinite(output) && output > 0 ? output : 16_384,
-      },
-      ...(item?.vision === true ? { attachment: true, modalities: { input: ["text", "image"], output: ["text"] } } : {}),
+      ...(Object.keys(limit).length ? { limit } : {}),
     }]]
   })
 }
@@ -681,23 +787,28 @@ function createPlugin(options = {}, directory) {
     provider: {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
-        if (auth?.type !== "api" || !auth.key) return provider.models ?? defaultModels()
-        try {
-          const response = await fetchImpl(`${baseURL}/models`, {
-            headers: { authorization: `Bearer ${auth.key}`, accept: "application/json" },
-            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          })
-          if (response.status === 401 || response.status === 403) {
-            await response.body?.cancel().catch(() => {})
-            throw Object.assign(new Error(`MAAS 拒绝此 API Key（HTTP ${response.status}），请重新登录或检查密钥`), { signIn: "expired" })
+        const catalog = async () => {
+          if (auth?.type !== "api" || !auth.key) return provider.models ?? defaultModels()
+          try {
+            const response = await fetchImpl(`${baseURL}/models`, {
+              headers: { authorization: `Bearer ${auth.key}`, accept: "application/json" },
+              signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            })
+            if (response.status === 401 || response.status === 403) {
+              await response.body?.cancel().catch(() => {})
+              throw Object.assign(new Error(`MAAS 拒绝此 API Key（HTTP ${response.status}），请重新登录或检查密钥`), { signIn: "expired" })
+            }
+            if (!response.ok) return provider.models ?? defaultModels()
+            const models = catalogEntries(await response.json())
+            return Object.keys(models).length ? Object.fromEntries(models) : provider.models ?? defaultModels()
+          } catch (error) {
+            if (error?.signIn === "expired") throw error
+            return provider.models ?? defaultModels()
           }
-          if (!response.ok) return provider.models ?? defaultModels()
-          const models = catalogEntries(await response.json())
-          return Object.keys(models).length ? Object.fromEntries(models) : provider.models ?? defaultModels()
-        } catch (error) {
-          if (error?.signIn === "expired") throw error
-          return provider.models ?? defaultModels()
         }
+        // The catalog stays the source of which models exist; the fallbacks
+        // only correct the capabilities of ones already in it.
+        return applyFallback(await catalog())
       },
     },
   }
@@ -710,9 +821,11 @@ export const _internal = {
   DEFAULT_BASE,
   DEFAULT_TOTAL_POINTS,
   SEED_MODELS,
+  FALLBACK_SPECS,
   normalizeBase,
   defaultModels,
   catalogEntries,
+  applyFallback,
   usageFromPayload,
   usagesFromText,
   tapUsageResponse,
